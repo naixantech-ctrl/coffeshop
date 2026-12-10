@@ -1,106 +1,182 @@
-async function sha512Hex(text) {
-  const buf = await crypto.subtle.digest('SHA-512', new TextEncoder().encode(text));
-  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+const MIDTRANS_SANDBOX_BASE = "https://api.sandbox.midtrans.com";
+
+function jsonResponse(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization",
+      ...extraHeaders,
+    },
+  });
 }
 
-export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
+function midtransAuthHeader(serverKey) {
+  const token = btoa(`${serverKey}:`);
+  return `Basic ${token}`;
+}
 
-    if (url.pathname === '/api/pay/payments' && request.method === 'POST') {
-      try {
-        const { order_id, amount } = await request.json();
-        const gross = Math.round(Number(amount));
-        if (!order_id || !(gross > 0)) {
-          return Response.json({ error: 'order_id atau amount tidak valid' }, { status: 400 });
-        }
+async function sha512Hex(rawText) {
+  const encoded = new TextEncoder().encode(rawText);
+  const hashBuffer = await crypto.subtle.digest("SHA-512", encoded);
+  const hashArray = Array.from(new Uint8Array(hashBuffer));
+  return hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
+}
 
-        const auth = btoa(`${env.MIDTRANS_SERVER_KEY}:`);
-        const midOrderId = `${order_id}-${Date.now().toString().slice(-5)}`;
-
-        const res = await fetch('https://api.sandbox.midtrans.com/v2/charge', {
-          method: 'POST',
-          headers: {
-            'Accept': 'application/json',
-            'Content-Type': 'application/json',
-            'Authorization': `Basic ${auth}`
-          },
-          body: JSON.stringify({
-            payment_type: 'qris',
-            transaction_details: {
-              order_id: midOrderId,
-              gross_amount: gross
-            },
-            qris: { acquirer: 'gopay' }
-          })
-        });
-
-        const data = await res.json();
-        const qrAction = (data.actions || []).find(
-          a => a.name === 'generate-qr-code-v2' || a.name === 'generate-qr-code'
-        );
-
-        if (!qrAction) {
-          return Response.json(
-            { error: data.status_message || 'Gagal membuat QRIS' },
-            { status: 400 }
-          );
-        }
-
-        return Response.json({
-          qr: qrAction.url,
-          ref: midOrderId,
-          expires: Date.now() + 15 * 60 * 1000
-        });
-      } catch (err) {
-        return Response.json({ error: String(err.message || err) }, { status: 500 });
-      }
-    }
-
-    if (url.pathname === '/api/pay/webhook' && request.method === 'POST') {
-      try {
-        const body = await request.json();
-        const { order_id, status_code, gross_amount, signature_key, transaction_status } = body;
-
-        const base = `${order_id}${status_code}${gross_amount}`;
-        const validSigs = await Promise.all(
-          [env.MIDTRANS_SIGNATURE_KEY, env.MIDTRANS_SERVER_KEY]
-            .filter(Boolean)
-            .map(k => sha512Hex(base + k))
-        );
-
-        if (!validSigs.includes(signature_key)) {
-          return new Response('Invalid signature', { status: 403 });
-        }
-
-        if (transaction_status === 'settlement' || transaction_status === 'capture') {
-          const realOrderId = String(order_id).replace(/-\d{5}$/, '');
-          const nowIso = new Date().toISOString();
-
-          await fetch(
-            `https://wjxjydxxykvfecwmkeay.supabase.co/rest/v1/orders?id=eq.${encodeURIComponent(realOrderId)}`,
-            {
-              method: 'PATCH',
-              headers: {
-                'Content-Type': 'application/json',
-                'apikey': env.SUPABASE_SERVICE_ROLE_KEY,
-                'Authorization': `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`
-              },
-              body: JSON.stringify({
-                paid: true,
-                pa: nowIso,
-                ts: nowIso
-              })
-            }
-          );
-        }
-
-        return Response.json({ ok: true });
-      } catch (err) {
-        return Response.json({ error: String(err.message || err) }, { status: 500 });
-      }
-    }
-
-    return env.ASSETS.fetch(request);
+async function supabaseRpc(env, fnName, args) {
+  if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) {
+    throw new Error("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY");
   }
-};
+  const res = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/${fnName}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      apikey: env.SUPABASE_SERVICE_ROLE_KEY,
+      Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
+    },
+    body: JSON.stringify(args),
+  });
+  const text = await res.text();
+  let parsed = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    parsed = text;
+  }
+  if (!res.ok) {
+    throw new Error(`Supabase RPC ${fnName} failed (${res.status}): ${text}`);
+  }
+  return parsed;
+}
+
+async function handleCreatePayment(request, env) {
+  if (!env.MIDTRANS_SERVER_KEY) {
+    return jsonResponse({ error: "MIDTRANS_SERVER_KEY is not configured" }, 500);
+  }
+
+  const body = await request.json().catch(() => ({}));
+  const orderId = String(body.order_id || "").trim();
+  const method = String(body.method || "qris").toLowerCase();
+  const grossAmount = Math.round(Number(body.gross_amount || 0));
+
+  if (!orderId || grossAmount <= 0) {
+    return jsonResponse({ error: "order_id and positive gross_amount are required" }, 400);
+  }
+
+  let chargePayload;
+  if (method === "dana") {
+    chargePayload = {
+      payment_type: "dana",
+      transaction_details: {
+        order_id: orderId,
+        gross_amount: grossAmount,
+      },
+      dana: {
+        callback_url: body.callback_url || `https://coffeshop.naixantech.workers.dev/?order_id=${encodeURIComponent(orderId)}`,
+      },
+    };
+  } else {
+    chargePayload = {
+      payment_type: "qris",
+      transaction_details: {
+        order_id: orderId,
+        gross_amount: grossAmount,
+      },
+      qris: {
+        acquirer: "gopay",
+      },
+    };
+  }
+
+  const midtransRes = await fetch(`${MIDTRANS_SANDBOX_BASE}/v2/charge`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      Authorization: midtransAuthHeader(env.MIDTRANS_SERVER_KEY),
+    },
+    body: JSON.stringify(chargePayload),
+  });
+
+  const midtransData = await midtransRes.json().catch(() => ({}));
+  if (!midtransRes.ok) {
+    return jsonResponse(
+      { error: "Midtrans charge failed", detail: midtransData },
+      midtransRes.status
+    );
+  }
+
+  const qrAction = Array.isArray(midtransData.actions)
+    ? midtransData.actions.find((a) => a.name === "generate-qr-code") || midtransData.actions[0]
+    : null;
+
+  return jsonResponse({
+    ok: true,
+    order_id: midtransData.order_id || orderId,
+    transaction_status: midtransData.transaction_status || "pending",
+    qr_string: midtransData.qr_string || null,
+    qr_url: qrAction?.url || null,
+    redirect_url: midtransData.redirect_url || null,
+    raw: midtransData,
+  });
+}
+
+async function handleMidtransWebhook(request, env) {
+  if (!env.MIDTRANS_SERVER_KEY) {
+    return jsonResponse({ error: "MIDTRANS_SERVER_KEY is not configured" }, 500);
+  }
+
+  const payload = await request.json().catch(() => null);
+  if (!payload || !payload.order_id || !payload.status_code || !payload.gross_amount || !payload.signature_key) {
+    return jsonResponse({ error: "Invalid Midtrans notification payload" }, 400);
+  }
+
+  const expectedSignature = await sha512Hex(
+    `${payload.order_id}${payload.status_code}${payload.gross_amount}${env.MIDTRANS_SERVER_KEY}`
+  );
+
+  if (expectedSignature !== String(payload.signature_key).toLowerCase()) {
+    return jsonResponse({ error: "Invalid signature key" }, 401);
+  }
+
+  const txStatus = String(payload.transaction_status || "").toLowerCase();
+  const fraudStatus = String(payload.fraud_status || "").toLowerCase();
+  const isPaid =
+    (txStatus === "settlement" || (txStatus === "capture" && fraudStatus !== "challenge")) &&
+    fraudStatus !== "deny";
+
+  if (isPaid) {
+    await supabaseRpc(env, "mark_order_paid", {
+      p_order_id: String(payload.order_id),
+      p_payment_ref: String(payload.transaction_id || payload.order_id),
+      p_payment_method: String(payload.payment_type || "midtrans"),
+    });
+  }
+
+  return jsonResponse({
+    ok: true,
+    order_id: payload.order_id,
+    transaction_status: txStatus,
+    paid: isPaid,
+  });
+}
+
+async function handleOrderStatus(request, env) {
+  const url = new URL(request.url);
+  const orderId = String(url.searchParams.get("order_id") || "").trim();
+  if (!orderId) {
+    return jsonResponse({ error: "order_id is required" }, 400);
+  }
+
+  const result = await supabaseRpc(env, "web_order_status", {
+    p_order_id: orderId,
+  });
+
+  const row = Array.isArray(result) ? result[0] : result;
+  return jsonResponse({
+    ok: true,
+    order_id: orderId,
+    paid: Boolean(row?.paid),
+    status: row?.status || (row?.paid ? "Lunas" : "Menunggu Pembayaran"),
