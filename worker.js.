@@ -1,0 +1,106 @@
+async function sha512Hex(text) {
+  const buf = await crypto.subtle.digest('SHA-512', new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    if (url.pathname === '/api/pay/payments' && request.method === 'POST') {
+      try {
+        const { order_id, amount } = await request.json();
+        const gross = Math.round(Number(amount));
+        if (!order_id || !(gross > 0)) {
+          return Response.json({ error: 'order_id atau amount tidak valid' }, { status: 400 });
+        }
+
+        const auth = btoa(`${env.MIDTRANS_SERVER_KEY}:`);
+        const midOrderId = `${order_id}-${Date.now().toString().slice(-5)}`;
+
+        const res = await fetch('https://api.sandbox.midtrans.com/v2/charge', {
+          method: 'POST',
+          headers: {
+            'Accept': 'application/json',
+            'Content-Type': 'application/json',
+            'Authorization': `Basic ${auth}`
+          },
+          body: JSON.stringify({
+            payment_type: 'qris',
+            transaction_details: {
+              order_id: midOrderId,
+              gross_amount: gross
+            },
+            qris: { acquirer: 'gopay' }
+          })
+        });
+
+        const data = await res.json();
+        const qrAction = (data.actions || []).find(
+          a => a.name === 'generate-qr-code-v2' || a.name === 'generate-qr-code'
+        );
+
+        if (!qrAction) {
+          return Response.json(
+            { error: data.status_message || 'Gagal membuat QRIS' },
+            { status: 400 }
+          );
+        }
+
+        return Response.json({
+          qr: qrAction.url,
+          ref: midOrderId,
+          expires: Date.now() + 15 * 60 * 1000
+        });
+      } catch (err) {
+        return Response.json({ error: String(err.message || err) }, { status: 500 });
+      }
+    }
+
+    if (url.pathname === '/api/pay/webhook' && request.method === 'POST') {
+      try {
+        const body = await request.json();
+        const { order_id, status_code, gross_amount, signature_key, transaction_status } = body;
+
+        const base = `${order_id}${status_code}${gross_amount}`;
+        const validSigs = await Promise.all(
+          [env.MIDTRANS_SIGNATURE_KEY, env.MIDTRANS_SERVER_KEY]
+            .filter(Boolean)
+            .map(k => sha512Hex(base + k))
+        );
+
+        if (!validSigs.includes(signature_key)) {
+          return new Response('Invalid signature', { status: 403 });
+        }
+
+        if (transaction_status === 'settlement' || transaction_status === 'capture') {
+          const realOrderId = String(order_id).replace(/-\d{5}$/, '');
+          const nowIso = new Date().toISOString();
+
+          await fetch(
+            `https://wjxjydxxykvfecwmkeay.supabase.co/rest/v1/orders?id=eq.${encodeURIComponent(realOrderId)}`,
+            {
+              method: 'PATCH',
+              headers: {
+                'Content-Type': 'application/json',
+                'apikey': env.SUPABASE_SERVICE_ROLE_KEY,
+                'Authorization': `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`
+              },
+              body: JSON.stringify({
+                paid: true,
+                pa: nowIso,
+                ts: nowIso
+              })
+            }
+          );
+        }
+
+        return Response.json({ ok: true });
+      } catch (err) {
+        return Response.json({ error: String(err.message || err) }, { status: 500 });
+      }
+    }
+
+    return env.ASSETS.fetch(request);
+  }
+};
