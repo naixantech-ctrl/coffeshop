@@ -74,7 +74,9 @@ async function handleCreatePayment(request, env) {
         gross_amount: grossAmount,
       },
       dana: {
-        callback_url: body.callback_url || `https://coffeshop.naixantech.workers.dev/?order_id=${encodeURIComponent(orderId)}`,
+        callback_url:
+          body.callback_url ||
+          `https://coffeshop.naixantech.workers.dev/?order_id=${encodeURIComponent(orderId)}`,
       },
     };
   } else {
@@ -129,7 +131,13 @@ async function handleMidtransWebhook(request, env) {
   }
 
   const payload = await request.json().catch(() => null);
-  if (!payload || !payload.order_id || !payload.status_code || !payload.gross_amount || !payload.signature_key) {
+  if (
+    !payload ||
+    !payload.order_id ||
+    !payload.status_code ||
+    !payload.gross_amount ||
+    !payload.signature_key
+  ) {
     return jsonResponse({ error: "Invalid Midtrans notification payload" }, 400);
   }
 
@@ -180,3 +188,34 @@ async function handleOrderStatus(request, env) {
     order_id: orderId,
     paid: Boolean(row?.paid),
     status: row?.status || (row?.paid ? "Lunas" : "Menunggu Pembayaran"),
+    data: row || null,
+  });
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") {
+      return jsonResponse({}, 204);
+    }
+
+    const url = new URL(request.url);
+
+    if (request.method === "POST" && url.pathname === "/api/payment/create") {
+      return handleCreatePayment(request, env);
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/midtrans/webhook") {
+      return handleMidtransWebhook(request, env);
+    }
+
+    if (request.method === "GET" && url.pathname === "/api/order/status") {
+      return handleOrderStatus(request, env);
+    }
+
+    if (env.ASSETS && typeof env.ASSETS.fetch === "function") {
+      return env.ASSETS.fetch(request);
+    }
+
+    return new Response("Not found", { status: 404 });
+  },
+};
