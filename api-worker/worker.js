@@ -1,13 +1,17 @@
 const MIDTRANS_SANDBOX_BASE = "https://api.sandbox.midtrans.com";
 
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+};
+
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization",
+      ...CORS_HEADERS,
     },
   });
 }
@@ -20,15 +24,17 @@ async function sha512Hex(text) {
 }
 
 async function supabaseRpc(env, fnName, args) {
-  if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) {
+  const sbUrl = String(env.SUPABASE_URL || "").trim().replace(/\/+$/, "");
+  const sbKey = String(env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+  if (!sbUrl || !sbKey) {
     throw new Error("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY");
   }
-  const res = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/${fnName}`, {
+  const res = await fetch(`${sbUrl}/rest/v1/rpc/${fnName}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      apikey: env.SUPABASE_SERVICE_ROLE_KEY,
-      Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
+      apikey: sbKey,
+      Authorization: `Bearer ${sbKey}`,
     },
     body: JSON.stringify(args),
   });
@@ -42,15 +48,16 @@ async function supabaseRpc(env, fnName, args) {
 }
 
 async function createPayment(req, env) {
-  if (!env.MIDTRANS_SERVER_KEY) {
+  const serverKey = String(env.MIDTRANS_SERVER_KEY || "").trim();
+  if (!serverKey) {
     return jsonResponse({ error: "MIDTRANS_SERVER_KEY missing" }, 500);
   }
   const body = await req.json().catch(() => ({}));
   const orderId = String(body.order_id || "").trim();
   const method = String(body.method || "qris").toLowerCase();
-  const grossAmount = Math.round(Number(body.gross_amount || 0));
+  const grossAmount = Math.round(Number(body.gross_amount ?? body.amount ?? 0));
   if (!orderId || grossAmount <= 0) {
-    return jsonResponse({ error: "order_id and positive gross_amount required" }, 400);
+    return jsonResponse({ error: "order_id and positive amount required" }, 400);
   }
 
   const payload =
@@ -75,15 +82,18 @@ async function createPayment(req, env) {
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json",
-      Authorization: `Basic ${btoa(`${env.MIDTRANS_SERVER_KEY}:`)}`,
+      Authorization: `Basic ${btoa(`${serverKey}:`)}`,
     },
     body: JSON.stringify(payload),
   });
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) return jsonResponse({ error: "Midtrans error", detail: data }, r.status);
+  const validMidtrans = r.ok && (!data.status_code || ["200", "201", "202"].includes(String(data.status_code)));
+  if (!validMidtrans) {
+    return jsonResponse({ error: "Midtrans error", detail: data }, r.ok ? 400 : r.status);
+  }
 
   const action = Array.isArray(data.actions)
-    ? data.actions.find((a) => a.name === "generate-qr-code") || data.actions[0]
+    ? data.actions.find((a) => a.name === "generate-qr-code" || a.name === "generate-qr-code-v2") || data.actions[0]
     : null;
 
   return jsonResponse({
@@ -98,14 +108,15 @@ async function createPayment(req, env) {
 }
 
 async function midtransWebhook(req, env) {
-  if (!env.MIDTRANS_SERVER_KEY) {
+  const serverKey = String(env.MIDTRANS_SERVER_KEY || "").trim();
+  if (!serverKey) {
     return jsonResponse({ error: "MIDTRANS_SERVER_KEY missing" }, 500);
   }
   const p = await req.json().catch(() => null);
   if (!p?.order_id || !p?.status_code || !p?.gross_amount || !p?.signature_key) {
     return jsonResponse({ error: "Invalid payload" }, 400);
   }
-  const expected = await sha512Hex(`${p.order_id}${p.status_code}${p.gross_amount}${env.MIDTRANS_SERVER_KEY}`);
+  const expected = await sha512Hex(`${p.order_id}${p.status_code}${p.gross_amount}${serverKey}`);
   if (expected !== String(p.signature_key).toLowerCase()) {
     return jsonResponse({ error: "Invalid signature" }, 401);
   }
@@ -139,11 +150,17 @@ async function orderStatus(req, env) {
 
 export default {
   async fetch(request, env) {
-    if (request.method === "OPTIONS") return jsonResponse({}, 204);
-    const { pathname } = new URL(request.url);
-    if (request.method === "POST" && pathname === "/api/payment/create") return createPayment(request, env);
-    if (request.method === "POST" && pathname === "/api/midtrans/webhook") return midtransWebhook(request, env);
-    if (request.method === "GET" && pathname === "/api/order/status") return orderStatus(request, env);
-    return new Response("Worker OK", { status: 200 });
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+    try {
+      const { pathname } = new URL(request.url);
+      if (request.method === "POST" && pathname === "/api/payment/create") return await createPayment(request, env);
+      if (request.method === "POST" && pathname === "/api/midtrans/webhook") return await midtransWebhook(request, env);
+      if (request.method === "GET" && pathname === "/api/order/status") return await orderStatus(request, env);
+      return new Response("Worker OK", { status: 200, headers: CORS_HEADERS });
+    } catch (err) {
+      return jsonResponse({ error: err?.message || "Internal Worker Error" }, 500);
+    }
   },
 };
