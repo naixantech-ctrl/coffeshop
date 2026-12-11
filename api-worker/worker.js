@@ -54,28 +54,16 @@ async function createPayment(req, env) {
   }
   const body = await req.json().catch(() => ({}));
   const orderId = String(body.order_id || "").trim();
-  const method = String(body.method || "qris").toLowerCase();
   const grossAmount = Math.round(Number(body.gross_amount ?? body.amount ?? 0));
   if (!orderId || grossAmount <= 0) {
     return jsonResponse({ error: "order_id and positive amount required" }, 400);
   }
 
-  const payload =
-    method === "dana"
-      ? {
-          payment_type: "dana",
-          transaction_details: { order_id: orderId, gross_amount: grossAmount },
-          dana: {
-            callback_url:
-              body.callback_url ||
-              `https://coffeshop.naixantech.workers.dev/?order_id=${encodeURIComponent(orderId)}`,
-          },
-        }
-      : {
-          payment_type: "qris",
-          transaction_details: { order_id: orderId, gross_amount: grossAmount },
-          qris: { acquirer: "gopay" },
-        };
+  const payload = {
+    payment_type: "qris",
+    transaction_details: { order_id: orderId, gross_amount: grossAmount },
+    qris: { acquirer: "gopay" },
+  };
 
   const r = await fetch(`${MIDTRANS_SANDBOX_BASE}/v2/charge`, {
     method: "POST",
