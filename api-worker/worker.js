@@ -126,7 +126,7 @@ async function midtransWebhook(req, env) {
 async function orderStatus(req, env) {
   const orderId = String(new URL(req.url).searchParams.get("order_id") || "").trim();
   if (!orderId) return jsonResponse({ error: "order_id required" }, 400);
-  const res = await supabaseRpc(env, "web_order_status", { p_order_id: orderId });
+  const res = await supabaseRpc(env, "web_order_status", { p_id: orderId });
   const row = Array.isArray(res) ? res[0] : res;
   return jsonResponse({
     ok: true,
